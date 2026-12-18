@@ -1,0 +1,17 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M9 7H19.5C21.1569 7 22.5 8.34315 22.5 10V14.5C22.5 16.1569 21.1569 17.5 19.5 17.5H13L9 21V17.5C7.61929 17.5 6.5 16.3807 6.5 15V10C6.5 8.34315 7.84315 7 9 7Z" fill="url(#full-search-chat)"/>
+  <path d="M9.5 10.5H17.5M9.5 13.5H14.5" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round"/>
+  <circle cx="25" cy="25" r="4.75" stroke="url(#full-search-ring)" stroke-width="2.5"/>
+  <path d="M28.4 28.4L31.4 31.4" stroke="#658EFF" stroke-width="2.7" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="full-search-chat" x1="7" y1="7" x2="22" y2="21" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7AC2FF"/>
+      <stop offset="1" stop-color="#4A65E8"/>
+    </linearGradient>
+    <linearGradient id="full-search-ring" x1="20.25" y1="20.25" x2="29.75" y2="29.75" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#41E1AC"/>
+      <stop offset="0.65" stop-color="#658EFF"/>
+      <stop offset="1" stop-color="#41E1AC"/>
+    </linearGradient>
+  </defs>
+</svg>

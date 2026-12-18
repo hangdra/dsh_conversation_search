@@ -1,0 +1,94 @@
+# 提问与结论搜索
+
+搜索侧边栏原有的会话搜索框，只替换它的**内容检索**部分。标题、工作区和会话 ID 的本地匹配保持原样。输入框的占位文字仍可能是旧文案“搜索会话名称”。
+
+## 搜索范围
+
+对所有可见工作区的普通会话，按不区分大小写的字面文本匹配会话日志中的以下内容：
+
+- 用户实际输入的提问（`user/message`，来源为 `user` 且带有 `rpcId`；不含可选插件合成的无 `rpcId` 的 `user` 通知）；
+- 助手结论回复的文本（`assistant/message`，且该消息不含工具调用块）。
+
+不搜索以下内容：
+
+- 工具调用参数、命令调用和命令输出；
+- 带工具调用的助手中间回复；
+- 思考内容（reasoning）；
+- 运行时注入的上下文、技能目录、时间上下文、审批文本等非用户输入；
+- 请求头、系统/开发者消息；
+- 图片和附件。
+
+匹配的是会话日志中出现过的提问和结论，因此已经被压缩或替换的旧消息仍可能命中；后续的阴影化不会删除已经在结果中的匹配。它支持匹配较大词内的片段，以及紧邻中文字符的文本，例如 `端口8000`、`0x8000`、`48000` 中的 `8000`。
+
+## 点击结果跳转
+
+点击内容搜索结果会打开关联会话，并跳转到匹配的那条消息：
+
+1. 等待会话打开，必要时切回 Chat 视图；
+2. 加载会话历史，直到窗口覆盖匹配事件（包含等待正在进行的单页历史加载结束）；
+3. 展开被折叠的流程行；
+4. 把匹配消息和当前命中的具体文字滚动到视野中间；即使目标消息（例如很长的用户输入）高于整个视口，也会继续定位到实际命中位置；
+5. 用设置中的底色只标记当前匹配的文字（默认绿色），并用主题品牌色的短暂描边标出整条消息（开启减少动态效果时跳过描边动画）。
+
+标题、工作区和会话 ID 的本地匹配没有内容事件可定位，因此点击后只打开会话，不跳转。多个匹配时跳转到搜索选中的最佳匹配消息。侧边栏最多显示 20 条合并结果，没有分页。跳转意图只在对应搜索结果仍显示期间有效；清空搜索后即失效。如果历史加载或定位失败，会话仍会打开，失败原因写入浏览器控制台。跳转只滚动并高亮消息，不移动键盘焦点，也不触发读屏播报。
+
+## 结果展示与重复点击
+
+- 内容结果以会话为单位返回；侧栏还会把本地标题、工作区和会话 ID 的匹配与内容结果按会话合并，因此一个会话只显示一次。
+- 每条内容结果的摘要前会标明该会话内的命中次数，例如 `3 次匹配 · …`。次数是该会话中所有实际用户提问和助手结论里命中次数的总和，同一条消息里出现多次也会逐次计数。次数文字会使用配置的匹配底色突出显示。
+- 第一次点击从搜索选中的最佳匹配消息的第一个命中开始。再次点击同一个搜索结果会在该会话内跳到下一个命中；同一条消息里有多个命中时也会逐个跳转。到达最后一个命中后，下一次点击会循环回前面的命中。
+- 每个搜索结果会话各自保存下一次点击的位置；发起新的搜索会重置这些位置。
+- 首次点击会等待目标消息及其中具体匹配文字渲染完成，并在必要时重新读取滚动后重新渲染的消息行，再把该文字滚动到视野中间，避免需要点击第二次才显示高亮。
+
+## 点击后的搜索状态与增量索引
+
+- 点击搜索结果只打开会话并跳转，不关闭搜索框，也不清空或收起结果；可以继续点击其他结果或再次点击同一个结果。
+- 点击行内的归档恢复按钮等原有按钮仍按原逻辑工作；已归档会话仍显示原来的不可打开提示。
+- 原有清除按钮 **X** 仍会清空并收起搜索；`Esc` 保留界面原有的清空行为。
+- Host 保留最近 20 个**不同关键字**的增量索引（LRU），并持久化到磁盘（默认位于 profile 目录的 `.full-conversation-search/search-cache.json`）。关键字按忽略大小写、首尾空白和连续空白归一化。
+- 每个关键字记录每个会话已经处理到的事件序号（游标）和当前最佳命中。客户端每次搜索都会请求 Host，以便发现新内容；Host 会检查会话列表、持久化快照和正在运行的会话：新会话从序号 0 开始处理，已有会话只读取游标之后的新事件，未变化的会话直接跳过。
+- 因此，再次搜索同一关键字时，新增会话和已有会话的新增内容会被发现；已经处理过的历史部分不会重新搜索。
+- 由于索引只向前追加，删除、编辑或压缩旧消息不会让已有匹配从结果中消失；缓存被淘汰或插件重载后重新扫描时，仍按会话日志重新建立索引。
+- 增量索引保存在磁盘上：刷新页面、重新加载插件或重启 DSH 后仍会加载并继续增量搜索；可在插件页的“历史搜索存储”中选择保存位置或清空缓存。
+- “点击结果不关闭搜索”通过拦截当前搜索结果的点击、读取该行的会话标识并自行打开会话实现，依赖当前 DSH 版本的侧栏渲染结构；升级 DSH 后需要复查。
+
+## 匹配文字底色
+
+在 Plugins 中打开本插件后，颜色选择会直接显示在插件描述下方；Settings 中也有独立的“提问与结论搜索”页。默认绿色（`#22c55e`），可使用预设色或自定义颜色；文字颜色会根据亮度自动选为深色或浅色，保证对比度。
+
+颜色保存在插件配置的 `highlightColor` 字段中，修改后即时生效。它用于打开搜索结果后对匹配文字的背景高亮，也会用于会话结果摘要前的“N 次匹配”计数文字，避免计数在摘要里太浅而看不清；再次搜索、打开其他会话或停用插件时会清除旧的文字高亮。该效果使用浏览器的 CSS Custom Highlight API；运行环境不支持时仍保留整条消息的描边提示。
+
+## 历史搜索缓存存储
+
+Plugins 页中本插件的设置区域（以及 Settings 中的独立页）在“匹配文字底色”下方额外显示“历史搜索存储”：
+
+- **存储位置**：显示当前历史搜索数据（增量索引缓存）所在目录；默认位于 profile 目录下的 `.full-conversation-search`。配置项为 `searchCacheDir`，留空表示使用默认位置。
+- **历史搜索数据总大小**：显示目标位置缓存文件的总字节大小（格式化为 B/KB/MB 等），同时显示已缓存关键字数量。
+- **选择位置**：点击后用 Windows 原生目录选择器（Web 版使用 Host 目录选择）选择新目录；选择后会把当前内存中以及旧目录里已保存的历史搜索数据全部**移动**到新目录（若新目录已有缓存则合并），并更新配置。下次搜索会从新位置加载。
+- **清空历史搜索缓存**：点击后先显示确认区，确认后删除目标位置保存的搜索缓存文件并清空内存索引；此操作不可恢复。
+
+缓存以原子写入方式保存（先写临时文件再改名），搜索完成后稍作延迟持久化；在插件页打开或执行选择/清空前会先落盘当前缓存。
+
+缓存现在会保存每个会话的全部命中消息和每条消息的命中次数，因此索引格式与旧版不同。旧版只保存最佳匹配的缓存会在升级后被忽略并重建一次：首次搜索相应关键字会重新扫描一次，之后继续按游标增量处理。
+
+## 使用与性能
+
+安装并启用后直接使用侧边栏原有的会话搜索框，不需要新的入口。子代理会话和旁支会话不会进入结果，因为它们本来就不出现在侧边栏中；已归档会话仍按侧边栏当前的归档过滤规则显示。
+
+未命中缓存的搜索会通过 DSH 的会话读取层读取并解析本地会话日志，不访问网络，也不会写入会话数据。增量索引记录每个会话的游标，后续搜索只处理新增部分。在当前约 55 个会话、约 221 MB 解压文本的环境中，本次实测单次首次查询约 1 秒，关键字未变化时重复查询约 6 毫秒。单个无法读取的会话会被跳过并在 Host 日志中记录一次警告，其余会话仍会返回结果。
+
+## 停用与兼容性
+
+停用插件后会恢复 DSH 原有的 Host 搜索实现，并移除客户端的结果跳转、搜索保持、文字高亮和颜色设置页，同时释放 Host 增量索引。本插件针对当前运行的 DSH `0.3.0-rc.3` 替换 `sessionController.search`，以及客户端的 `sessions.search` / `uiWorkspace.openSession` 行为，并拦截搜索结果点击；跳转依赖当前 Chat 视图的节点标记，以及 Chat 作为首个固定视图标签的布局。升级 DSH 后，如果这些接口、标记或侧栏搜索结果行的渲染结构发生变化，需要同步更新插件。
+
+## English summary
+
+This plugin keeps the existing sidebar session search UI and its local title/workspace/session-id matching, but replaces the content-retrieval layer. It searches actual user questions (user messages with a user rpcId source) and assistant conclusions (assistant messages without tool-call blocks) across every visible workspace using case-insensitive literal matching, including substrings inside larger tokens and adjacent to CJK text. Tool-call arguments, command data, tool output, reasoning, injected context, and intermediate tool-using replies are excluded. Clicking a content result opens the session, switches back to Chat if needed, loads history through the matched message, reveals folded rows, scrolls the message and the exact matching occurrence into view, marks the current matching text with a configurable background color (green by default), and briefly outlines the row. Search results stay open after a click; the X clear button still clears and closes them.
+
+The Host keeps an incremental index for the 20 most recent distinct keywords and persists it to disk (by default `search-cache.json` under `.full-conversation-search` in the profile directory). Each keyword records a per-session event cursor, every matching message, and the best match; every search still asks the Host so that new sessions and new events are discovered. New sessions are scanned from event 0, changed sessions only from their cursor, and unchanged sessions are skipped, so previously searched content is not searched again. The index is append-only: matches from old messages stay even if those messages are later compacted or shadowed. Reloading the plugin, disabling it, or restarting DSH reloads the persisted index instead of clearing it. The cache format now stores all matching messages and their occurrence counts; caches written by the previous format are ignored and rebuilt once on the next search.
+
+Search results remain session-level and one row per session. Each content row gets a localized count prefix such as `3 matches · …`; the count is the total number of occurrences across that session's matching user questions and assistant conclusions. The first click starts at the best matching message. Clicking the same result again advances through the remaining occurrences in the session (including multiple occurrences inside one message), wraps around at the end, and starts each click from the exact occurrence rather than centering only the whole message. Clicking waits for the target text to render and re-resolves the row after scrolling, so a long user message or a result whose content arrives a moment later is highlighted on the first click. Results are capped at 20 sessions with no paging.
+
+The matched-text background color defaults to green (`#22c55e`) and can be set directly on the plugin's page in Plugins or in Settings using presets or a custom color; the text color is chosen automatically for contrast. The color is stored in the plugin config field `highlightColor` and applies to the highlighted occurrence after opening a result. It is also used to emphasize the `N matches` count in each sidebar result row so the count is readable against the secondary text color. The highlight uses the browser CSS Custom Highlight API, with the row outline as a fallback. Failed jumps still open the session and log to the browser console. In the current environment (about 55 sessions and 221 MB of decompressed text), the first search for a keyword took about 1 second and an unchanged repeat took about 6 milliseconds.
+
+The plugin page also shows search history storage settings: the current directory, total size of the cached search data, and cached keyword count. Choosing a new directory moves all persisted search data there (merging with any cache already present), and clearing the cache asks for confirmation before deleting the cache file at the current location and clearing the in-memory index.
