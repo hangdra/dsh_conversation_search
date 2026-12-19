@@ -2,6 +2,42 @@
 
 搜索侧边栏原有的会话搜索框，只替换它的**内容检索**部分。标题、工作区和会话 ID 的本地匹配保持原样。输入框的占位文字仍可能是旧文案“搜索会话名称”。
 
+## 安装脚本
+
+仓库根目录包含 Windows 和 macOS 的安装脚本，用于把当前仓库安装到 DSH Desktop 的 `desktop` profile。脚本会调用 DSH 安装自带的 `dsh plugin` 命令，以本地 `link:` 方式安装这个目录，并确认 `dsh.profile.bundles` 已选中该插件；不下载外部脚本。
+
+前提：至少启动过一次 DSH，且 `desktop` profile 已初始化。
+
+### Windows
+
+- 双击 `install.cmd`，或在 **独立的** PowerShell 窗口中运行：
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\install.ps1
+  ```
+
+- 如果 DSH 正在运行，脚本会提示你保存工作，然后关闭 DSH、安装插件，并重新打开 DSH。加 `-Yes` 可跳过关闭确认。
+- 其他参数：`-Check` 只显示检测结果、不修改任何内容；`-NoRestart` 安装后不重新打开 DSH；`-AppPath` 指定 `DeepSeek Harness.exe` 或安装目录；`-CliPath` 指定 `dsh.cmd`。
+
+### macOS
+
+- 双击 `install.command`，或在 **独立的** 终端中运行：
+
+  ```sh
+  chmod +x install.sh
+  ./install.sh
+  ```
+
+- 如果 macOS 阻止直接打开 `install.command`，可右键选择“打开”，或直接在终端执行 `bash install.sh`。
+- 如果 DSH 正在运行，脚本会提示你保存工作，然后关闭 DSH、安装插件，并重新打开 DSH。加 `--yes` 可跳过关闭确认。
+- 其他参数：`--check` 只显示检测结果、不修改任何内容；`--no-restart` 安装后不重新打开 DSH；`--app` 指定 `DeepSeek Harness.app` 或可执行文件；`--cli` 指定 `dsh`。
+
+### 注意事项
+
+- DSH Desktop 的 `desktop` profile 在运行期间由桌面应用独占，安装时 DSH 必须完全退出。脚本会自动关闭并重新打开 DSH；不要从 DSH 的内置终端运行它，否则关闭 DSH 也会终止安装进程。脚本检测到这种环境时会拒绝继续，请从 Windows Terminal/PowerShell 或 macOS 终端运行。
+- 如果安装时 DSH 没有运行，脚本只写入 profile，不会自动启动 DSH；下次启动后生效。安装完成后可在 **Plugins** 页面确认插件已启用。
+- 脚本默认使用正在运行的 DSH 安装自带的 CLI 和 profile 路径；如果没有运行中的 DSH 且使用了自定义 `DSH_HOME`，请先在终端设置同名环境变量。
+
 ## 搜索范围
 
 对所有可见工作区的普通会话，按不区分大小写的字面文本匹配会话日志中的以下内容：
@@ -92,3 +128,5 @@ Search results remain session-level and one row per session. Each content row ge
 The matched-text background color defaults to green (`#22c55e`) and can be set directly on the plugin's page in Plugins or in Settings using presets or a custom color; the text color is chosen automatically for contrast. The color is stored in the plugin config field `highlightColor` and applies to the highlighted occurrence after opening a result. It is also used to emphasize the `N matches` count in each sidebar result row so the count is readable against the secondary text color. The highlight uses the browser CSS Custom Highlight API, with the row outline as a fallback. Failed jumps still open the session and log to the browser console. In the current environment (about 55 sessions and 221 MB of decompressed text), the first search for a keyword took about 1 second and an unchanged repeat took about 6 milliseconds.
 
 The plugin page also shows search history storage settings: the current directory, total size of the cached search data, and cached keyword count. Choosing a new directory moves all persisted search data there (merging with any cache already present), and clearing the cache asks for confirmation before deleting the cache file at the current location and clearing the in-memory index.
+
+The repository root includes install scripts for Windows (`install.cmd` / `install.ps1`) and macOS (`install.command` / `install.sh`). They use the running DSH Desktop installation's bundled `dsh plugin` command to link this checkout into the `desktop` profile, verify that the bundle is selected, and close and reopen DSH around the change. DSH must be fully closed while the profile is updated, so do not run the installer from inside DSH's own terminal. Use `-Check` / `--check` to inspect the detected paths without changing anything, or `-NoRestart` / `--no-restart` to install without reopening DSH.
