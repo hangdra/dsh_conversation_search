@@ -4,7 +4,13 @@ set -euo pipefail
 PRODUCT_NAME="DeepSeek Harness"
 BUNDLE_ID="com.deepseek.dsh"
 PROFILE_NAME="desktop"
-PLUGIN_DIR="$(cd -P "$(dirname "$0")" && pwd)"
+# Resolve the on-disk spelling of the directory, not the spelling typed by
+# the caller. macOS volumes are case-insensitive but DSH compares linked-root
+# paths case-sensitively, so a "code" link to a "Code" directory would install
+# but its bare imports (for example @deepseek-ai/schemastery) would not
+# resolve. /bin/pwd -P returns the canonical case; bash's builtin pwd may keep
+# the caller's spelling.
+PLUGIN_DIR="$(cd -P "$(dirname "$0")" && /bin/pwd -P)"
 
 YES=0
 CHECK=0
