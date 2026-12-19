@@ -39,6 +39,15 @@ window.__ModuleLoader__.load({
       preview: 'matched text',
       matchCountOne: '{count} match',
       matchCountMany: '{count} matches',
+      metaUngrouped: 'Ungrouped',
+      metaLastActive: 'Last active {time}',
+      metaTooltip: 'Workspace: {workspace} · Last active: {time}',
+      activityNow: 'now',
+      activityMinutes: '{count}m ago',
+      activityHours: '{count}h ago',
+      activityDays: '{count}d ago',
+      activityMonths: '{count}mo ago',
+      activityYears: '{count}y ago',
       green: 'Green',
       yellow: 'Yellow',
       blue: 'Blue',
@@ -75,6 +84,15 @@ window.__ModuleLoader__.load({
       preview: '匹配文字',
       matchCountOne: '{count} 次匹配',
       matchCountMany: '{count} 次匹配',
+      metaUngrouped: '未分组',
+      metaLastActive: '最后对话 {time}',
+      metaTooltip: '工作区：{workspace} · 最后对话：{time}',
+      activityNow: '刚刚',
+      activityMinutes: '{count} 分钟前',
+      activityHours: '{count} 小时前',
+      activityDays: '{count} 天前',
+      activityMonths: '{count} 个月前',
+      activityYears: '{count} 年前',
       green: '绿色',
       yellow: '黄色',
       blue: '蓝色',
@@ -131,6 +149,9 @@ window.__ModuleLoader__.load({
         let countLabels = new Map()
         let countRefreshTimer
         let countObserver
+        let metaRefreshTimer
+        let metaClockTimer
+        let metaSessionUnsubscribe
         let jumpToken = 0
         let cancelJump = null
 
@@ -273,6 +294,7 @@ window.__ModuleLoader__.load({
           activeSearch = token
           searchItems = []
           countLabels = new Map()
+          scheduleSearchMetaRefresh()
           if (signal && typeof signal.addEventListener === 'function') {
             signal.addEventListener('abort', () => {
               if (token !== searchToken) return
@@ -282,6 +304,7 @@ window.__ModuleLoader__.load({
               searchItems = []
               countLabels = new Map()
               clearCountHighlights()
+              cleanupSearchMetadata()
             }, { once: true })
           }
 
@@ -318,6 +341,7 @@ window.__ModuleLoader__.load({
             searchItems = items
             countLabels = labels
             scheduleCountHighlightRefresh()
+            scheduleSearchMetaRefresh()
             return {
               ...result,
               value: {
@@ -378,6 +402,170 @@ window.__ModuleLoader__.load({
             window.CSS.highlights.set(COUNT_HIGHLIGHT_NAME, highlight)
           } catch {
             // The label keeps its normal text style when the registry refuses it.
+          }
+        }
+
+        function formatSearchActivityTime(updatedAt, now) {
+          if (!Number.isFinite(updatedAt) || updatedAt <= 0) return ''
+          const elapsed = Math.max(0, now - updatedAt)
+          if (elapsed < 60_000) return translate('activityNow')
+          const minutes = Math.floor(elapsed / 60_000)
+          if (minutes < 60) return translate('activityMinutes', { count: minutes })
+          const hours = Math.floor(elapsed / 3_600_000)
+          if (hours < 24) return translate('activityHours', { count: hours })
+          const days = Math.floor(elapsed / 86_400_000)
+          if (days < 30) return translate('activityDays', { count: days })
+          if (days < 365) {
+            return translate('activityMonths', { count: Math.max(1, Math.floor(days / 30)) })
+          }
+          return translate('activityYears', { count: Math.max(1, Math.floor(days / 365)) })
+        }
+
+        function formatSearchActivityAbsolute(updatedAt) {
+          if (!Number.isFinite(updatedAt) || updatedAt <= 0) return ''
+          const date = new Date(updatedAt)
+          if (Number.isNaN(date.getTime())) return ''
+          const pad = value => String(value).padStart(2, '0')
+          return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+            + `${pad(date.getHours())}:${pad(date.getMinutes())}`
+        }
+
+        function searchResultMetaParts(row) {
+          let injected
+          const managed = []
+          for (const child of row.children || []) {
+            if (typeof child.hasAttribute === 'function' && child.hasAttribute('data-fcs-search-meta')) {
+              injected = child
+            } else {
+              managed.push(child)
+            }
+          }
+          const metaLine = managed[1]
+          const workspaceEl = metaLine && metaLine.children && metaLine.children[0]
+          return { injected, metaLine, workspaceEl }
+        }
+
+        function createSearchResultMetaRow() {
+          const metaRow = document.createElement('div')
+          metaRow.setAttribute('data-fcs-search-meta', '')
+          metaRow.style.display = 'flex'
+          metaRow.style.alignItems = 'baseline'
+          metaRow.style.gap = '6px'
+          metaRow.style.minWidth = '0'
+          metaRow.style.margin = '0 0 2px calc(16px + var(--dsh-sidebar-label-gap))'
+          metaRow.style.overflow = 'hidden'
+          metaRow.style.whiteSpace = 'nowrap'
+          metaRow.style.fontSize = '12px'
+          metaRow.style.lineHeight = '17px'
+
+          const workspace = document.createElement('span')
+          workspace.setAttribute('data-fcs-search-meta-workspace', '')
+          workspace.style.flex = '0 1 auto'
+          workspace.style.minWidth = '0'
+          workspace.style.overflow = 'hidden'
+          workspace.style.textOverflow = 'ellipsis'
+          workspace.style.whiteSpace = 'nowrap'
+          workspace.style.fontWeight = '500'
+
+          const separator = document.createElement('span')
+          separator.setAttribute('aria-hidden', 'true')
+          separator.textContent = '·'
+          separator.style.flex = 'none'
+
+          const time = document.createElement('span')
+          time.setAttribute('data-fcs-search-meta-time', '')
+          time.style.flex = 'none'
+          time.style.fontVariantNumeric = 'tabular-nums'
+
+          metaRow.appendChild(workspace)
+          metaRow.appendChild(separator)
+          metaRow.appendChild(time)
+          return metaRow
+        }
+
+        function refreshSearchMetadata() {
+          if (activeSearch === null || typeof document === 'undefined') return
+          const listSnapshot = sessions.list && typeof sessions.list.getSnapshot === 'function'
+            ? sessions.list.getSnapshot()
+            : undefined
+          const now = Date.now()
+          for (const row of document.querySelectorAll('[data-sidebar-list-area] [role="treeitem"]')) {
+            const result = readSearchResult(row)
+            if (!result || typeof result.id !== 'string') continue
+            const parts = searchResultMetaParts(row)
+            const oldWorkspace = parts.workspaceEl && typeof parts.workspaceEl.textContent === 'string'
+              ? parts.workspaceEl.textContent.trim()
+              : ''
+            const resultWorkspace = typeof result.workspace === 'string' ? result.workspace.trim() : ''
+            const workspaceLabel = resultWorkspace || oldWorkspace || translate('metaUngrouped')
+            const summary = listSnapshot && listSnapshot.byId ? listSnapshot.byId[result.id] : undefined
+            const updatedAt = summary && Number.isFinite(summary.updatedAt) ? summary.updatedAt : 0
+            const relative = formatSearchActivityTime(updatedAt, now)
+            const absolute = formatSearchActivityAbsolute(updatedAt)
+            const timeLabel = relative === '' ? '' : translate('metaLastActive', { time: relative })
+
+            let metaRow = parts.injected
+            if (metaRow === undefined) {
+              metaRow = createSearchResultMetaRow()
+              row.insertBefore(metaRow, row.firstElementChild)
+            }
+            if (!metaRow.children || metaRow.children.length < 3) continue
+            const workspaceSpan = metaRow.children[0]
+            const separator = metaRow.children[1]
+            const timeSpan = metaRow.children[2]
+
+            if (parts.workspaceEl) {
+              if (!parts.workspaceEl.hasAttribute('data-fcs-search-meta-hidden-workspace')) {
+                parts.workspaceEl.setAttribute(
+                  'data-fcs-search-meta-original-display',
+                  parts.workspaceEl.style.display || '',
+                )
+                parts.workspaceEl.setAttribute('data-fcs-search-meta-hidden-workspace', '')
+              }
+              if (parts.workspaceEl.style.display !== 'none') parts.workspaceEl.style.display = 'none'
+            }
+
+            if (workspaceSpan.textContent !== workspaceLabel) workspaceSpan.textContent = workspaceLabel
+            if (timeSpan.textContent !== timeLabel) timeSpan.textContent = timeLabel
+            workspaceSpan.style.display = workspaceLabel === '' ? 'none' : ''
+            separator.style.display = workspaceLabel !== '' && timeLabel !== '' ? '' : 'none'
+            timeSpan.style.display = timeLabel === '' ? 'none' : ''
+
+            const textColor = result.archived === true
+              ? 'var(--dsw-alias-label-caption)'
+              : 'var(--dsw-alias-label-secondary)'
+            workspaceSpan.style.color = textColor
+            timeSpan.style.color = textColor
+            separator.style.color = result.archived === true
+              ? textColor
+              : 'var(--dsw-alias-label-tertiary)'
+
+            const tooltipTime = absolute || relative
+            const tooltip = tooltipTime === ''
+              ? workspaceLabel
+              : translate('metaTooltip', { workspace: workspaceLabel, time: tooltipTime })
+            if (metaRow.title !== tooltip) metaRow.title = tooltip
+          }
+        }
+
+        function scheduleSearchMetaRefresh() {
+          if (activeSearch === null || metaRefreshTimer !== undefined) return
+          metaRefreshTimer = window.setTimeout(() => {
+            metaRefreshTimer = undefined
+            refreshSearchMetadata()
+          }, 0)
+        }
+
+        function cleanupSearchMetadata() {
+          if (typeof document === 'undefined') return
+          for (const metaRow of document.querySelectorAll('[data-fcs-search-meta]')) {
+            if (metaRow.parentNode) metaRow.parentNode.removeChild(metaRow)
+          }
+          for (const workspaceEl of document.querySelectorAll('[data-fcs-search-meta-hidden-workspace]')) {
+            const original = workspaceEl.getAttribute('data-fcs-search-meta-original-display') || ''
+            workspaceEl.style.display = original
+            workspaceEl.removeAttribute('data-fcs-search-meta-hidden-workspace')
+            workspaceEl.removeAttribute('data-fcs-search-meta-original-display')
           }
         }
 
@@ -458,14 +646,23 @@ window.__ModuleLoader__.load({
         const sidebarList = document.querySelector('[data-sidebar-list-area]') || document.body
         if (sidebarList && typeof window.MutationObserver === 'function') {
           countObserver = new window.MutationObserver(() => {
-            if (activeSearch === null || countLabels.size === 0) return
-            scheduleCountHighlightRefresh()
+            if (activeSearch === null) return
+            if (countLabels.size > 0) scheduleCountHighlightRefresh()
+            scheduleSearchMetaRefresh()
           })
           countObserver.observe(sidebarList, {
             childList: true,
             subtree: true,
             characterData: true,
           })
+        }
+        if (sessions.list && typeof sessions.list.subscribe === 'function') {
+          metaSessionUnsubscribe = sessions.list.subscribe(scheduleSearchMetaRefresh)
+        }
+        if (typeof window.setInterval === 'function') {
+          metaClockTimer = window.setInterval(() => {
+            if (activeSearch !== null) scheduleSearchMetaRefresh()
+          }, 60_000)
         }
         ctx.effect(() => () => {
           document.removeEventListener('click', onSearchResultClick, true)
@@ -479,6 +676,19 @@ window.__ModuleLoader__.load({
             window.clearTimeout(countRefreshTimer)
             countRefreshTimer = undefined
           }
+          if (metaRefreshTimer !== undefined) {
+            window.clearTimeout(metaRefreshTimer)
+            metaRefreshTimer = undefined
+          }
+          if (metaClockTimer !== undefined) {
+            if (typeof window.clearInterval === 'function') window.clearInterval(metaClockTimer)
+            metaClockTimer = undefined
+          }
+          if (typeof metaSessionUnsubscribe === 'function') {
+            metaSessionUnsubscribe()
+            metaSessionUnsubscribe = undefined
+          }
+          cleanupSearchMetadata()
           if (styleElement !== undefined && styleElement.parentNode !== null) {
             styleElement.parentNode.removeChild(styleElement)
           }
