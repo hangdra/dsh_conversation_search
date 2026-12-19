@@ -58,15 +58,18 @@
 
 ## 点击结果跳转
 
-点击内容搜索结果会打开关联会话，并跳转到匹配的那条消息：
+点击内容搜索结果会打开关联会话，并定位到匹配的具体文字：
 
 1. 等待会话打开，必要时切回 Chat 视图；
 2. 加载会话历史，直到窗口覆盖匹配事件（包含等待正在进行的单页历史加载结束）；
 3. 展开被折叠的流程行；
-4. 把匹配消息和当前命中的具体文字滚动到视野中间；即使目标消息（例如很长的用户输入）高于整个视口，也会继续定位到实际命中位置；
-5. 用设置中的底色只标记当前匹配的文字（默认绿色），并用主题品牌色的短暂描边标出整条消息（开启减少动态效果时跳过描边动画）。
+4. 直接定位当前命中的具体文字，并把它滚动到会话滚动区域的**可见阅读区**中央；这个阅读区会扣除底部输入框等固定区域。即使目标消息（例如很长的用户输入）高于整个视口，也以实际命中文字为准，不会只把整条消息居中；
+5. 点击后的一小段时间内会反复确认滚动位置：窗口尺寸、侧栏、输入框高度变化，或会话恢复、折叠展开导致重新排版时，会继续校正到命中文字；用户自己滚动或按键后会立即停止校正；
+6. 用设置中的底色只标记当前匹配的文字（默认绿色），并用主题品牌色的短暂描边标出整条消息（开启减少动态效果时跳过描边动画）。
 
-标题、工作区和会话 ID 的本地匹配没有内容事件可定位，因此点击后只打开会话，不跳转。多个匹配时跳转到搜索选中的最佳匹配消息。侧边栏最多显示 20 条合并结果，没有分页。跳转意图只在对应搜索结果仍显示期间有效；清空搜索后即失效。如果历史加载或定位失败，会话仍会打开，失败原因写入浏览器控制台。跳转只滚动并高亮消息，不移动键盘焦点，也不触发读屏播报。
+标题、工作区和会话 ID 的本地匹配没有内容事件可定位，因此点击后只打开会话，不跳转。多个匹配时第一次定位到搜索选中的最佳匹配消息中的第一个命中。侧边栏最多显示 20 条合并结果，没有分页。跳转意图只在对应搜索结果仍显示期间有效；清空搜索后即失效。如果历史加载或定位失败，会话仍会打开，失败原因写入浏览器控制台。跳转只滚动并高亮消息，不移动键盘焦点，也不触发读屏播报。
+
+同一个会话已打开时再次点击结果，会重新定位到本次选择的命中，而不是停在会话原来的阅读位置。两处命中如果已在同一屏的同一行，页面可能不需要产生纵向滚动，但当前命中的着色会切换。
 
 ## 结果展示与重复点击
 
@@ -74,7 +77,7 @@
 - 每条内容结果的摘要前会标明该会话内的命中次数，例如 `3 次匹配 · …`。次数是该会话中所有实际用户提问和助手结论里命中次数的总和，同一条消息里出现多次也会逐次计数。次数文字会使用配置的匹配底色突出显示。
 - 第一次点击从搜索选中的最佳匹配消息的第一个命中开始。再次点击同一个搜索结果会在该会话内跳到下一个命中；同一条消息里有多个命中时也会逐个跳转。到达最后一个命中后，下一次点击会循环回前面的命中。
 - 每个搜索结果会话各自保存下一次点击的位置；发起新的搜索会重置这些位置。
-- 首次点击会等待目标消息及其中具体匹配文字渲染完成，并在必要时重新读取滚动后重新渲染的消息行，再把该文字滚动到视野中间，避免需要点击第二次才显示高亮。
+- 首次点击会等待目标消息及其中具体匹配文字渲染完成，并在必要时重新读取滚动后重新渲染的消息行，再把该文字滚动到可见阅读区中央；窗口不是全屏、布局重排或会话恢复滚动位置时也会重新校正，避免需要点击第二次才显示高亮或停在原来的消息位置。
 
 ## 点击后的搜索状态与增量索引
 
@@ -115,15 +118,15 @@ Plugins 页中本插件的设置区域（以及 Settings 中的独立页）在�
 
 ## 停用与兼容性
 
-停用插件后会恢复 DSH 原有的 Host 搜索实现，并移除客户端的结果跳转、搜索保持、文字高亮和颜色设置页，同时释放 Host 增量索引。本插件针对当前运行的 DSH `0.3.0-rc.3` 替换 `sessionController.search`，以及客户端的 `sessions.search` / `uiWorkspace.openSession` 行为，并拦截搜索结果点击；跳转依赖当前 Chat 视图的节点标记，以及 Chat 作为首个固定视图标签的布局。升级 DSH 后，如果这些接口、标记或侧栏搜索结果行的渲染结构发生变化，需要同步更新插件。
+停用插件后会恢复 DSH 原有的 Host 搜索实现，并移除客户端的结果跳转、搜索保持、文字高亮和颜色设置页，同时释放 Host 增量索引。本插件针对当前运行的 DSH `0.3.0-rc.3` 替换 `sessionController.search`，以及客户端的 `sessions.search` / `uiWorkspace.openSession` 行为，并拦截搜索结果点击；跳转依赖当前 Chat 视图的节点标记、`[data-conversation-scroll]` / `[data-composer-seat]` 标记（用于识别会话滚动区并避开底部输入框），以及 Chat 作为首个固定视图标签的布局。标记缺失时会退回通用的祖先滚动逻辑。升级 DSH 后，如果这些接口、标记或侧栏搜索结果行的渲染结构发生变化，需要同步更新插件。
 
 ## English summary
 
-This plugin keeps the existing sidebar session search UI and its local title/workspace/session-id matching, but replaces the content-retrieval layer. It searches actual user questions (user messages with a user rpcId source) and assistant conclusions (assistant messages without tool-call blocks) across every visible workspace using case-insensitive literal matching, including substrings inside larger tokens and adjacent to CJK text. Tool-call arguments, command data, tool output, reasoning, injected context, and intermediate tool-using replies are excluded. Clicking a content result opens the session, switches back to Chat if needed, loads history through the matched message, reveals folded rows, scrolls the message and the exact matching occurrence into view, marks the current matching text with a configurable background color (green by default), and briefly outlines the row. Search results stay open after a click; the X clear button still clears and closes them.
+This plugin keeps the existing sidebar session search UI and its local title/workspace/session-id matching, but replaces the content-retrieval layer. It searches actual user questions (user messages with a user rpcId source) and assistant conclusions (assistant messages without tool-call blocks) across every visible workspace using case-insensitive literal matching, including substrings inside larger tokens and adjacent to CJK text. Tool-call arguments, command data, tool output, reasoning, injected context, and intermediate tool-using replies are excluded. Clicking a content result opens the session, switches back to Chat if needed, loads history through the matched message, reveals folded rows, centers the exact matching occurrence in the transcript's visible reading band above the docked composer, rechecks that position briefly after layout or restore changes, marks the current matching text with a configurable background color (green by default), and briefly outlines the row. A user scroll or key press stops the recheck. Search results stay open after a click; the X clear button still clears and closes them.
 
 The Host keeps an incremental index for the 20 most recent distinct keywords and persists it to disk (by default `search-cache.json` under `.full-conversation-search` in the profile directory). Each keyword records a per-session event cursor, every matching message, and the best match; every search still asks the Host so that new sessions and new events are discovered. New sessions are scanned from event 0, changed sessions only from their cursor, and unchanged sessions are skipped, so previously searched content is not searched again. The index is append-only: matches from old messages stay even if those messages are later compacted or shadowed. Reloading the plugin, disabling it, or restarting DSH reloads the persisted index instead of clearing it. The cache format now stores all matching messages and their occurrence counts; caches written by the previous format are ignored and rebuilt once on the next search.
 
-Search results remain session-level and one row per session. Each content row gets a localized count prefix such as `3 matches · …`; the count is the total number of occurrences across that session's matching user questions and assistant conclusions. The first click starts at the best matching message. Clicking the same result again advances through the remaining occurrences in the session (including multiple occurrences inside one message), wraps around at the end, and starts each click from the exact occurrence rather than centering only the whole message. Clicking waits for the target text to render and re-resolves the row after scrolling, so a long user message or a result whose content arrives a moment later is highlighted on the first click. Results are capped at 20 sessions with no paging.
+Search results remain session-level and one row per session. Each content row gets a localized count prefix such as `3 matches · …`; the count is the total number of occurrences across that session's matching user questions and assistant conclusions. The first click starts at the best matching message. Clicking the same result again advances through the remaining occurrences in the session (including multiple occurrences inside one message), wraps around at the end, and starts each click from the exact occurrence rather than centering only the whole message. Clicking waits for the target text to render, centers it in the visible transcript band above the docked composer, and rechecks that position for a short time after layout changes, restores, or fold transitions, so a long user message, a non-fullscreen window, or a result whose content arrives a moment later is highlighted on the first click. Two occurrences already on the same visible line may require no vertical scroll while their highlight still switches. Results are capped at 20 sessions with no paging.
 
 The matched-text background color defaults to green (`#22c55e`) and can be set directly on the plugin's page in Plugins or in Settings using presets or a custom color; the text color is chosen automatically for contrast. The color is stored in the plugin config field `highlightColor` and applies to the highlighted occurrence after opening a result. It is also used to emphasize the `N matches` count in each sidebar result row so the count is readable against the secondary text color. The highlight uses the browser CSS Custom Highlight API, with the row outline as a fallback. Failed jumps still open the session and log to the browser console. In the current environment (about 55 sessions and 221 MB of decompressed text), the first search for a keyword took about 1 second and an unchanged repeat took about 6 milliseconds.
 

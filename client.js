@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
     const HIDDEN_REVEAL_WAIT_MS = 1500
     const SCROLL_SETTLE_MS = 30
     const OCCURRENCE_WAIT_MS = 2000
-    const OCCURRENCE_SETTLE_MS = 50
+    const OCCURRENCE_STABILIZE_DELAYS = [80, 180, 280, 400]
     const DEFAULT_HIGHLIGHT_COLOR = '#22c55e'
     const SETTINGS_NAMESPACE = 'full-conversation-search'
     const SETTINGS_SECTION_ID = 'full-conversation-search'
@@ -602,36 +602,38 @@ window.__ModuleLoader__.load({
           await waitForElementVisible(element, signal, isCurrent)
           if (signal.aborted || !isCurrent()) return
 
-          // First bring the message row into view. For a long message this
-          // only centers the row; the matched occurrence may still be far
-          // above or below the viewport, so center the exact occurrence next.
-          element.scrollIntoView({
-            block: 'center',
-            inline: 'nearest',
-            behavior: 'auto',
-          })
-          await sleep(SCROLL_SETTLE_MS, signal)
-          if (signal.aborted || !isCurrent()) return
-          // Scrolling a virtualized transcript can remount the row. Re-read the
-          // rendered target before locating its text so the occurrence and the
-          // highlight use the current DOM, not a detached element.
-          const refreshed = await waitForRenderedTarget(node.key, target, signal, isCurrent)
-          if (refreshed !== element) {
-            element = refreshed
+          let occurrence
+          const direct = findTargetOccurrence(element, target)
+          if (direct.found && direct.range !== undefined && rangeHasSize(direct.range)) {
+            occurrence = direct.range
+          } else {
+            // Some content is materialized only once its row enters the
+            // viewport. Reveal the row, then wait for the matched text.
+            centerElementInScrollableAncestors(element)
+            await sleep(SCROLL_SETTLE_MS, signal)
+            if (signal.aborted || !isCurrent()) return
+            element = await waitForRenderedTarget(node.key, target, signal, isCurrent)
             revealHiddenAncestors(element)
             await waitForElementVisible(element, signal, isCurrent)
             if (signal.aborted || !isCurrent()) return
+            occurrence = await waitForOccurrence(element, target, signal, isCurrent)
           }
-          const occurrence = await waitForOccurrence(element, target, signal, isCurrent)
           if (signal.aborted || !isCurrent()) return
-          if (occurrence !== undefined) {
-            setHighlightedRange(occurrence)
-            centerOccurrence(occurrence, element)
-            await sleep(OCCURRENCE_SETTLE_MS, signal)
-            if (signal.aborted || !isCurrent()) return
-            centerOccurrence(occurrence, element)
+          if (occurrence === undefined || !rangeHasSize(occurrence)) {
+            centerElementInScrollableAncestors(element)
+            highlightElement(element)
+            return
           }
+          setHighlightedRange(occurrence)
+          centerOccurrence(occurrence, element)
           highlightElement(element)
+          const outlinedElement = element
+          const stabilized = await stabilizeOccurrence(node.key, target, element, occurrence, signal, isCurrent)
+          if (signal.aborted || !isCurrent()) return
+          element = stabilized.element
+          occurrence = stabilized.occurrence
+          setHighlightedRange(occurrence)
+          if (element !== outlinedElement) highlightElement(element)
         }
 
         async function waitForBinding(ctx, sessionId, signal, isCurrent) {
@@ -791,22 +793,8 @@ window.__ModuleLoader__.load({
           for (;;) {
             if (signal.aborted) signal.throwIfAborted()
             if (!isCurrent()) throw new Error('navigation superseded')
-            const candidates = []
-            for (const element of document.querySelectorAll('[data-chat-node-key]')) {
-              if (element.getAttribute('data-chat-node-key') === nodeKey) candidates.push(element)
-            }
-            if (candidates.length > 0) {
-              const query = normalizeMatchText(target.query)
-              const preferred = candidates.filter(element => (
-                element.getAttribute('data-chat-group-part') !== 'reasoning'
-              ))
-              const withMatch = query === ''
-                ? undefined
-                : preferred.find(element => normalizeMatchText(element.textContent || '').includes(query))
-              if (withMatch !== undefined) return withMatch
-              if (preferred.length > 0) return preferred[0]
-              return candidates[0]
-            }
+            const rendered = findRenderedTarget(nodeKey, target)
+            if (rendered !== undefined) return rendered
             if (Date.now() >= deadline) throw new Error('matching conversation row did not render')
             await sleep(50, signal)
           }
@@ -840,14 +828,10 @@ window.__ModuleLoader__.load({
 
         async function waitForOccurrence(element, target, signal, isCurrent) {
           const deadline = Date.now() + OCCURRENCE_WAIT_MS
-          const query = typeof target.query === 'string' ? target.query : ''
-          const index = Number.isSafeInteger(target.occurrenceIndex) && target.occurrenceIndex >= 0
-            ? target.occurrenceIndex
-            : 0
           for (;;) {
             if (signal.aborted) signal.throwIfAborted()
             if (!isCurrent()) throw new Error('navigation superseded')
-            const found = findOccurrenceRange(element, query, index)
+            const found = findTargetOccurrence(element, target)
             if (found.found && found.range !== undefined && rangeHasSize(found.range)) {
               return found.range
             }
@@ -860,6 +844,44 @@ window.__ModuleLoader__.load({
             }
             await sleep(50, signal)
           }
+        }
+
+        async function stabilizeOccurrence(nodeKey, target, initialElement, initialRange, signal, isCurrent) {
+          let element = initialElement
+          let occurrence = initialRange
+          let userMoved = false
+          const scroller = findConversationScroller(initialElement)
+          const onUserIntent = () => { userMoved = true }
+          const intentTypes = ['wheel', 'pointerdown', 'touchstart', 'keydown']
+          if (scroller && typeof scroller.addEventListener === 'function') {
+            for (const type of intentTypes) {
+              scroller.addEventListener(type, onUserIntent, { capture: true, passive: true })
+            }
+          }
+          try {
+            for (const delay of OCCURRENCE_STABILIZE_DELAYS) {
+              await sleep(delay, signal)
+              if (signal.aborted || !isCurrent() || userMoved) break
+              const current = findRenderedTarget(nodeKey, target)
+              if (current === undefined) continue
+              const rect = current.getBoundingClientRect()
+              revealHiddenAncestors(current)
+              if (rect.width <= 0 || rect.height <= 0) continue
+              const found = findTargetOccurrence(current, target)
+              if (!found.found || found.range === undefined || !rangeHasSize(found.range)) continue
+              element = current
+              occurrence = found.range
+              setHighlightedRange(occurrence)
+              centerOccurrence(occurrence, element)
+            }
+          } finally {
+            if (scroller && typeof scroller.removeEventListener === 'function') {
+              for (const type of intentTypes) {
+                scroller.removeEventListener(type, onUserIntent, { capture: true })
+              }
+            }
+          }
+          return { element, occurrence }
         }
 
         function highlightElement(element) {
@@ -913,6 +935,24 @@ window.__ModuleLoader__.load({
 
     function normalizeMatchText(value) {
       return value.replace(/\s+/gu, ' ').trim().toLocaleLowerCase()
+    }
+
+    function findRenderedTarget(nodeKey, target) {
+      const candidates = []
+      for (const element of document.querySelectorAll('[data-chat-node-key]')) {
+        if (element.getAttribute('data-chat-node-key') === nodeKey) candidates.push(element)
+      }
+      if (candidates.length === 0) return undefined
+      const query = normalizeMatchText(target.query)
+      const preferred = candidates.filter(element => (
+        element.getAttribute('data-chat-group-part') !== 'reasoning'
+      ))
+      const withMatch = query === ''
+        ? undefined
+        : preferred.find(element => normalizeMatchText(element.textContent || '').includes(query))
+      if (withMatch !== undefined) return withMatch
+      if (preferred.length > 0) return preferred[0]
+      return candidates[0]
     }
 
     function readSearchResult(element) {
@@ -1117,6 +1157,17 @@ window.__ModuleLoader__.load({
         .join('\\s+')
     }
 
+    function occurrenceIndexOf(target) {
+      return Number.isSafeInteger(target.occurrenceIndex) && target.occurrenceIndex >= 0
+        ? target.occurrenceIndex
+        : 0
+    }
+
+    function findTargetOccurrence(element, target) {
+      const query = typeof target.query === 'string' ? target.query : ''
+      return findOccurrenceRange(element, query, occurrenceIndexOf(target))
+    }
+
     function findOccurrenceRange(element, query, targetIndex) {
       if (typeof document === 'undefined'
         || typeof document.createRange !== 'function'
@@ -1175,6 +1226,16 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function findConversationScroller(node) {
+      let element = node && node.nodeType === 1 ? node : node && node.parentElement
+      while (element) {
+        if (typeof element.hasAttribute === 'function'
+          && element.hasAttribute('data-conversation-scroll')) return element
+        element = element.parentElement
+      }
+      return undefined
+    }
+
     function isScrollableElement(element) {
       if (!element || typeof element.getBoundingClientRect !== 'function') return false
       if (element.scrollHeight <= element.clientHeight + 1
@@ -1185,40 +1246,73 @@ window.__ModuleLoader__.load({
         || /(auto|scroll|overlay)/.test(style.overflowX)
     }
 
-    function centerRangeInScrollableAncestors(range, fallbackElement) {
-      if (!range || typeof range.getBoundingClientRect !== 'function') {
+    function visibleScrollBand(element) {
+      const box = element.getBoundingClientRect()
+      const band = { top: box.top, bottom: box.bottom }
+      const composer = typeof element.querySelector === 'function'
+        ? element.querySelector('[data-composer-seat]')
+        : null
+      if (composer !== null) {
+        const composerRect = composer.getBoundingClientRect()
+        if (composerRect.height > 0 && composerRect.top > box.top + 1 && composerRect.top < box.bottom - 1) {
+          band.bottom = composerRect.top
+        }
+      }
+      if (band.bottom - band.top < 1) band.bottom = box.bottom
+      return band
+    }
+
+    function notifyChatReaderIntent(primary, fallbackElement, current) {
+      if (!primary || typeof Event !== 'function') return
+      const target = fallbackElement || current
+      if (!target || typeof target.dispatchEvent !== 'function') return
+      if (typeof primary.contains === 'function' && !primary.contains(target)) return
+      try {
+        target.dispatchEvent(new Event('beforematch', { bubbles: true, cancelable: true }))
+      } catch {
+        // The chat viewport may not expose reading intent in every embed.
+      }
+    }
+
+    function centerInScrollableAncestors(getRect, startNode, fallbackElement) {
+      const initialRect = getRect()
+      if (!initialRect || (initialRect.width <= 0 && initialRect.height <= 0)) {
         if (fallbackElement && typeof fallbackElement.scrollIntoView === 'function') {
           fallbackElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' })
         }
         return false
       }
-      let current = range.startContainer
+      let current = startNode
       if (current && current.nodeType !== 1) current = current.parentElement
-      if (!current && range.commonAncestorContainer) {
-        current = range.commonAncestorContainer.nodeType === 1
-          ? range.commonAncestorContainer
-          : range.commonAncestorContainer.parentElement
-      }
+      if (!current) current = fallbackElement
+      if (!current) return false
+      const primary = findConversationScroller(current)
+      notifyChatReaderIntent(primary, fallbackElement, current)
       let handled = false
       for (let element = current; element; element = element.parentElement) {
-        if (!isScrollableElement(element)) continue
-        const style = window.getComputedStyle(element)
-        const rect = range.getBoundingClientRect()
-        const box = element.getBoundingClientRect()
-        if (rect.width <= 0 && rect.height <= 0) break
+        const atPrimary = element === primary
+        if (!isScrollableElement(element)) {
+          if (atPrimary) break
+          continue
+        }
+        const rect = getRect()
+        if (!rect || (rect.width <= 0 && rect.height <= 0)) break
         handled = true
+        const style = window.getComputedStyle(element)
+        const box = element.getBoundingClientRect()
+        const band = visibleScrollBand(element)
         let top = element.scrollTop
         let left = element.scrollLeft
         if (/(auto|scroll|overlay)/.test(style.overflowY)) {
           const max = Math.max(0, element.scrollHeight - element.clientHeight)
-          const desired = element.scrollTop + (rect.top - box.top)
-            - (element.clientHeight - rect.height) / 2
+          const desired = element.scrollTop + (rect.top + rect.height / 2)
+            - (band.top + band.bottom) / 2
           top = Math.max(0, Math.min(desired, max))
         }
         if (/(auto|scroll|overlay)/.test(style.overflowX)) {
           const max = Math.max(0, element.scrollWidth - element.clientWidth)
-          const desired = element.scrollLeft + (rect.left - box.left)
-            - (element.clientWidth - rect.width) / 2
+          const desired = element.scrollLeft + (rect.left + rect.width / 2)
+            - (box.left + box.right) / 2
           left = Math.max(0, Math.min(desired, max))
         }
         if (Math.abs(top - element.scrollTop) > 1 || Math.abs(left - element.scrollLeft) > 1) {
@@ -1229,11 +1323,56 @@ window.__ModuleLoader__.load({
             element.scrollLeft = left
           }
         }
+        if (atPrimary) break
+      }
+      if (!handled && primary === undefined) {
+        const view = typeof window !== 'undefined'
+          && typeof window.scrollTo === 'function'
+          && typeof window.innerHeight === 'number'
+          ? window
+          : undefined
+        const scrolling = typeof document !== 'undefined'
+          ? (document.scrollingElement || document.documentElement)
+          : undefined
+        if (view && scrolling && scrolling.scrollHeight > scrolling.clientHeight + 1 && view.innerHeight > 0) {
+          const rect = getRect()
+          if (rect && (rect.width > 0 || rect.height > 0)) {
+            const current = typeof view.scrollY === 'number' ? view.scrollY : scrolling.scrollTop
+            const desired = current + (rect.top + rect.height / 2) - view.innerHeight / 2
+            view.scrollTo({ top: Math.max(0, desired), behavior: 'auto' })
+            handled = true
+          }
+        }
       }
       if (!handled && fallbackElement && typeof fallbackElement.scrollIntoView === 'function') {
         fallbackElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' })
       }
       return handled
+    }
+
+    function centerRangeInScrollableAncestors(range, fallbackElement) {
+      if (!range || typeof range.getBoundingClientRect !== 'function') {
+        if (fallbackElement && typeof fallbackElement.scrollIntoView === 'function') {
+          fallbackElement.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' })
+        }
+        return false
+      }
+      let startNode = range.startContainer
+      if (!startNode && range.commonAncestorContainer) startNode = range.commonAncestorContainer
+      return centerInScrollableAncestors(
+        () => range.getBoundingClientRect(),
+        startNode,
+        fallbackElement,
+      )
+    }
+
+    function centerElementInScrollableAncestors(element) {
+      if (!element || typeof element.getBoundingClientRect !== 'function') return false
+      return centerInScrollableAncestors(
+        () => element.getBoundingClientRect(),
+        element,
+        element,
+      )
     }
 
     function centerOccurrence(range, fallbackElement) {
