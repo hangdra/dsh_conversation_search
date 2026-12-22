@@ -2,7 +2,7 @@
   "name": "dsh-full-conversation-search",
   "version": "1.0.0",
   "private": true,
-  "description": "Searches actual user questions and assistant conclusions across every workspace conversation with a persisted incremental per-keyword index, workspace and last-activity metadata in search results, cycleable match navigation with per-session match counts, a configurable highlight color, and search-history storage management.",
+  "description": "Searches actual user questions and assistant conclusions across every workspace conversation with a persisted incremental shared text index, workspace and last-activity metadata in search results, cycleable match navigation with per-session match counts, a configurable highlight color, and search-history storage management.",
   "type": "module",
   "main": "index.js",
   "exports": {

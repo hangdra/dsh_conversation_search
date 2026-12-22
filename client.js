@@ -56,10 +56,10 @@ window.__ModuleLoader__.load({
       orange: 'Orange',
       teal: 'Teal',
       storageTitle: 'Search history storage',
-      storageDescription: 'Incremental search results are cached on disk so repeat searches stay fast across restarts. Choosing a new location moves all stored search data there.',
+      storageDescription: 'The local index stores question and answer text in plain text. Choose a private folder. Choosing a new location moves all stored search data there.',
       storageLocation: 'Storage location',
       storageSize: 'Total size of search history data',
-      storageEntries: 'Cached keywords',
+      storageEntries: 'Indexed sessions',
       storageDefault: 'Default location',
       chooseLocation: 'Choose location',
       clearCache: 'Clear search history cache',
@@ -101,10 +101,10 @@ window.__ModuleLoader__.load({
       orange: '橙色',
       teal: '青色',
       storageTitle: '历史搜索存储',
-      storageDescription: '搜索结果会以增量索引缓存到磁盘，重启后搜索同一关键字也能继续利用已有进度。选择新位置会把已保存的历史搜索数据全部移动到新位置。',
+      storageDescription: '索引在本地以明文保存提问和回答正文，所有关键词共用。请选择私密目录。选择新位置会把已保存的历史搜索数据全部移动到新位置。',
       storageLocation: '存储位置',
       storageSize: '历史搜索数据总大小',
-      storageEntries: '已缓存关键字',
+      storageEntries: '已索引会话',
       storageDefault: '默认位置',
       chooseLocation: '选择位置',
       clearCache: '清空历史搜索缓存',
@@ -142,6 +142,7 @@ window.__ModuleLoader__.load({
         const originalOpenSession = workspaceMethod.descriptor.value
         const originalSearch = sessionsMethod.descriptor.value
         let searchToken = 0
+        let lastSearchAt = -Infinity
         let pendingMatches = new Map()
         let pendingOpen = null
         let activeSearch = null
@@ -211,6 +212,7 @@ window.__ModuleLoader__.load({
               ? payload.defaultDirectory
               : current.defaultDirectory,
             sizeBytes: Number.isFinite(payload.sizeBytes) ? payload.sizeBytes : 0,
+            progress: payload.progress,
             entryCount: Number.isFinite(payload.entryCount) ? payload.entryCount : 0,
             ready: true,
           })
@@ -308,6 +310,14 @@ window.__ModuleLoader__.load({
             }, { once: true })
           }
 
+          // Keep isolated searches immediate. Coalesce rapid, cancellable input.
+          const now = performance.now()
+          const rapid = now - lastSearchAt < 200
+          lastSearchAt = now
+          if (rapid && signal?.addEventListener) {
+            await sleep(200, signal)
+            if (token !== searchToken) return { ok: true, value: { items: [], hasMore: false } }
+          }
           const result = await originalSearch.call(this, query, signal)
           if (signal && signal.aborted) return result
           if (token !== searchToken) return result
@@ -1674,6 +1684,11 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         void props.refreshSearchStorage()
       }, [])
+      React.useEffect(() => {
+        if (!storage.progress || storage.busy || storage.error) return
+        const timer = setTimeout(() => void props.refreshSearchStorage(), 500)
+        return () => clearTimeout(timer)
+      }, [storage.progress, storage.busy, storage.error])
       const disabled = !state.ready || !state.writable || state.saving
       const color = state.color
       const storageDisabled = storage.busy || !storage.ready
@@ -1833,7 +1848,7 @@ window.__ModuleLoader__.load({
               `${t('storageSize')}: `,
               h('strong', { style: { fontWeight: 600 } }, formatBytes(storage.sizeBytes)),
             ),
-            h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `${t('storageEntries')}: ${storage.entryCount}`),
+            h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `${t('storageEntries')}: ${storage.progress ? storage.progress.done + "/" + storage.progress.total : storage.entryCount}`),
           ),
           h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' } },
             h('button', {

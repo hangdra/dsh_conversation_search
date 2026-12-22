@@ -85,10 +85,10 @@
 - 点击搜索结果只打开会话并跳转，不关闭搜索框，也不清空或收起结果；可以继续点击其他结果或再次点击同一个结果。
 - 点击行内的归档恢复按钮等原有按钮仍按原逻辑工作；已归档会话仍显示原来的不可打开提示。
 - 原有清除按钮 **X** 仍会清空并收起搜索；`Esc` 保留界面原有的清空行为。
-- Host 保留最近 20 个**不同关键字**的增量索引（LRU），并持久化到磁盘（默认位于 profile 目录的 `.full-conversation-search/search-cache.json`）。关键字按忽略大小写、首尾空白和连续空白归一化。
-- 每个关键字记录每个会话已经处理到的事件序号（游标）和当前最佳命中。客户端每次搜索都会请求 Host，以便发现新内容；Host 会检查会话列表、持久化快照和正在运行的会话：新会话从序号 0 开始处理，已有会话只读取游标之后的新事件，未变化的会话直接跳过。
-- 因此，再次搜索同一关键字时，新增会话和已有会话的新增内容会被发现；已经处理过的历史部分不会重新搜索。
-- 由于索引只向前追加，删除、编辑或压缩旧消息不会让已有匹配从结果中消失；缓存被淘汰或插件重载后重新扫描时，仍按会话日志重新建立索引。
+- 所有关键词共享按会话组织的正文索引。启动后尝试后台预热，宿主仅在请求中提供服务时由首次搜索建立索引。最多同时读取 3 个会话，设置页可查看检查进度。
+- 每次搜索先检查会话列表和快照。事件数增加时按追加处理，事件数减少或数量不变但版本变化时重建该会话。旧内容改写同时事件数增长、或宿主未更新版本时可能需要手动清空索引。
+- 新关键词在内存中匹配正文。最近 20 个关键词的结果仅缓存在内存，更新会话后对应结果自动失效。
+- 索引默认位于 profile 目录的 `.full-conversation-search/search-cache.json`，包含明文提问和回答。请使用私密目录，注意备份和同步范围。
 - 增量索引保存在磁盘上：刷新页面、重新加载插件或重启 DSH 后仍会加载并继续增量搜索；可在插件页的“历史搜索存储”中选择保存位置或清空缓存。
 - “点击结果不关闭搜索”通过拦截当前搜索结果的点击、读取该行的会话标识并自行打开会话实现，依赖当前 DSH 版本的侧栏渲染结构；升级 DSH 后需要复查。
 
@@ -103,19 +103,19 @@
 Plugins 页中本插件的设置区域（以及 Settings 中的独立页）在“匹配文字底色”下方额外显示“历史搜索存储”：
 
 - **存储位置**：显示当前历史搜索数据（增量索引缓存）所在目录；默认位于 profile 目录下的 `.full-conversation-search`。配置项为 `searchCacheDir`，留空表示使用默认位置。
-- **历史搜索数据总大小**：显示目标位置缓存文件的总字节大小（格式化为 B/KB/MB 等），同时显示已缓存关键字数量。
+- **历史搜索数据总大小**：显示目标位置缓存文件的总字节大小（格式化为 B/KB/MB 等），同时显示已索引会话数量。
 - **选择位置**：点击后用 Windows 原生目录选择器（Web 版使用 Host 目录选择）选择新目录；选择后会把当前内存中以及旧目录里已保存的历史搜索数据全部**移动**到新目录（若新目录已有缓存则合并），并更新配置。下次搜索会从新位置加载。
 - **清空历史搜索缓存**：点击后先显示确认区，确认后删除目标位置保存的搜索缓存文件并清空内存索引；此操作不可恢复。
 
 缓存以原子写入方式保存（先写临时文件再改名），搜索完成后稍作延迟持久化；在插件页打开或执行选择/清空前会先落盘当前缓存。
 
-缓存现在会保存每个会话的全部命中消息和每条消息的命中次数，因此索引格式与旧版不同。旧版只保存最佳匹配的缓存会在升级后被忽略并重建一次：首次搜索相应关键字会重新扫描一次，之后继续按游标增量处理。
+旧版关键词缓存无法复用，升级后会重建一次。清空缓存会删除本地索引，下次搜索时重新建立。
 
 ## 使用与性能
 
 安装并启用后直接使用侧边栏原有的会话搜索框，不需要新的入口。子代理会话和旁支会话不会进入结果，因为它们本来就不出现在侧边栏中；已归档会话仍按侧边栏当前的归档过滤规则显示。
 
-未命中缓存的搜索会通过 DSH 的会话读取层读取并解析本地会话日志，不访问网络，也不会写入会话数据。增量索引记录每个会话的游标，后续搜索只处理新增部分。在当前约 55 个会话、约 221 MB 解压文本的环境中，本次实测单次首次查询约 1 秒，关键字未变化时重复查询约 6 毫秒。单个无法读取的会话会被跳过并在 Host 日志中记录一次警告，其余会话仍会返回结果。
+建立索引时通过 DSH 会话读取层读取本地日志，不修改原会话。读取失败的会话会跳过，下次查询重试。缺少增量读取服务时仍回退到逐会话读取。
 
 ## 停用与兼容性
 
@@ -125,12 +125,12 @@ Plugins 页中本插件的设置区域（以及 Settings 中的独立页）在�
 
 This plugin keeps the existing sidebar session search UI and its local title/workspace/session-id matching, but replaces the content-retrieval layer. It searches actual user questions (user messages with a user rpcId source) and assistant conclusions (assistant messages without tool-call blocks) across every visible workspace using case-insensitive literal matching, including substrings inside larger tokens and adjacent to CJK text. Tool-call arguments, command data, tool output, reasoning, injected context, and intermediate tool-using replies are excluded. Clicking a content result opens the session, switches back to Chat if needed, loads history through the matched message, reveals folded rows, centers the exact matching occurrence in the transcript's visible reading band above the docked composer, rechecks that position briefly after layout or restore changes, marks the current matching text with a configurable background color (green by default), and briefly outlines the row. A user scroll or key press stops the recheck. Search results stay open after a click; the X clear button still clears and closes them.
 
-The Host keeps an incremental index for the 20 most recent distinct keywords and persists it to disk (by default `search-cache.json` under `.full-conversation-search` in the profile directory). Each keyword records a per-session event cursor, every matching message, and the best match; every search still asks the Host so that new sessions and new events are discovered. New sessions are scanned from event 0, changed sessions only from their cursor, and unchanged sessions are skipped, so previously searched content is not searched again. The index is append-only: matches from old messages stay even if those messages are later compacted or shadowed. Reloading the plugin, disabling it, or restarting DSH reloads the persisted index instead of clearing it. The cache format now stores all matching messages and their occurrence counts; caches written by the previous format are ignored and rebuilt once on the next search.
+The Host stores a shared plain-text index of questions and answers in the profile directory under `.full-conversation-search/search-cache.json`. Use a private directory. Startup warmup or the first search rebuilds legacy caches. Searches check for changes and reuse unchanged text across keywords. The last 20 queries are memoized in memory. Growth is treated as an append. Clear the index if a rewrite coincides with growth or is not reflected in the session revision.
 
 Search results remain session-level and one row per session. Every result row shows its workspace and the session's last activity time above the title; the time uses the current session-list activity time, is shown as a relative time such as `Last active 5m ago`, and has the full date and time in its tooltip. It refreshes when session activity changes and while an open search remains displayed. Each content row gets a localized count prefix such as `3 matches · …`; the count is the total number of occurrences across that session's matching user questions and assistant conclusions. The first click starts at the best matching message. Clicking the same result again advances through the remaining occurrences in the session (including multiple occurrences inside one message), wraps around at the end, and starts each click from the exact occurrence rather than centering only the whole message. Clicking waits for the target text to render, centers it in the visible transcript band above the docked composer, and rechecks that position for a short time after layout changes, restores, or fold transitions, so a long user message, a non-fullscreen window, or a result whose content arrives a moment later is highlighted on the first click. Two occurrences already on the same visible line may require no vertical scroll while their highlight still switches. Results are capped at 20 sessions with no paging.
 
-The matched-text background color defaults to green (`#22c55e`) and can be set directly on the plugin's page in Plugins or in Settings using presets or a custom color; the text color is chosen automatically for contrast. The color is stored in the plugin config field `highlightColor` and applies to the highlighted occurrence after opening a result. It is also used to emphasize the `N matches` count in each sidebar result row so the count is readable against the secondary text color. The highlight uses the browser CSS Custom Highlight API, with the row outline as a fallback. Failed jumps still open the session and log to the browser console. In the current environment (about 55 sessions and 221 MB of decompressed text), the first search for a keyword took about 1 second and an unchanged repeat took about 6 milliseconds.
+The matched-text background color defaults to green (`#22c55e`) and can be set directly on the plugin's page in Plugins or in Settings using presets or a custom color; the text color is chosen automatically for contrast. The color is stored in the plugin config field `highlightColor` and applies to the highlighted occurrence after opening a result. It is also used to emphasize the `N matches` count in each sidebar result row so the count is readable against the secondary text color. The highlight uses the browser CSS Custom Highlight API, with the row outline as a fallback. Failed jumps still open the session and log to the browser console.
 
-The plugin page also shows search history storage settings: the current directory, total size of the cached search data, and cached keyword count. Choosing a new directory moves all persisted search data there (merging with any cache already present), and clearing the cache asks for confirmation before deleting the cache file at the current location and clearing the in-memory index.
+The plugin page also shows search history storage settings: the current directory, total size of the cached search data, and indexed session count. Choosing a new directory moves all persisted search data there (merging with any cache already present), and clearing the cache asks for confirmation before deleting the cache file at the current location and clearing the in-memory index.
 
 The repository root includes install scripts for Windows (`install.cmd` / `install.ps1`) and macOS (`install.command` / `install.sh`). They use the running DSH Desktop installation's bundled `dsh plugin` command to link this checkout into the `desktop` profile, verify that the bundle is selected, and close and reopen DSH around the change. DSH must be fully closed while the profile is updated, so do not run the installer from inside DSH's own terminal. Use `-Check` / `--check` to inspect the detected paths without changing anything, or `-NoRestart` / `--no-restart` to install without reopening DSH.

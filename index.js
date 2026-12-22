@@ -1,12 +1,3 @@
-/**
- * Host half of the question/conclusion search.
- *
- * The sidebar keeps one incremental index per keyword for the most recent 20
- * keywords. Each index stores the last event sequence processed per session;
- * unchanged sessions are skipped and changed sessions are read only from that
- * cursor, so already-searched history is not searched again.
- */
-
 import Schema from '@deepseek-ai/schemastery'
 import { promises as fs } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -18,7 +9,7 @@ const SNIPPET_LEAD_IN_CODE_UNITS = 10
 const SEARCH_CACHE_LIMIT = 20
 const DEFAULT_HIGHLIGHT_COLOR = '#22c55e'
 const CACHE_FILE_NAME = 'search-cache.json'
-const CACHE_VERSION = 2
+const CACHE_VERSION = 3
 const STORAGE_ROUTE = '/dsh-full-conversation-search/storage'
 const TYPE_RANK = {
   'user/message': 2,
@@ -95,7 +86,7 @@ export function apply(ctx, config) {
     await fs.mkdir(dir, { recursive: true })
     const target = join(dir, CACHE_FILE_NAME)
     const temp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
-    await fs.writeFile(temp, content, 'utf8')
+    await fs.writeFile(temp, content, { mode: 0o600, flag: 'wx' })
     try {
       await fs.rename(temp, target)
     } catch {
@@ -114,7 +105,6 @@ export function apply(ctx, config) {
     }
   }
   const writeCacheSnapshot = async () => {
-    if (searchCache.size === 0) return
     await writeCacheFile(readCacheDir(), serializeCacheMap(searchCache))
   }
   const flushPendingCache = async () => {
@@ -140,9 +130,6 @@ export function apply(ctx, config) {
       for (const [key, state] of loaded) {
         if (!searchCache.has(key)) searchCache.set(key, state)
       }
-      while (searchCache.size > SEARCH_CACHE_LIMIT) {
-        searchCache.delete(searchCache.keys().next().value)
-      }
     } catch (error) {
       if (!error || error.code !== 'ENOENT') {
         console.warn(`[full-conversation-search] could not read search cache: ${errorMessage(error)}`)
@@ -151,12 +138,36 @@ export function apply(ctx, config) {
   }
   const cacheReady = loadCacheFromDisk()
 
+  // Serialize refresh, relocation and clear. A second query reuses completed reads.
+  let pending = cacheReady
+  const exclusive = task => {
+    const result = pending.then(task)
+    pending = result.catch(() => {})
+    return result
+  }
+  let progress
+  const results = new Map()
+  const refresh = async (services, signal, query) => {
+    signal?.throwIfAborted()
+    const records = await services.provider.listSessions(signal)
+    const visible = records.filter(isSidebarSession)
+    progress = { done: 0, total: visible.length }
+    try {
+      await updateIndex(services, visible, signal, searchCache, warnedSessions, schedulePersist, progress)
+    } finally {
+      progress = undefined
+    }
+    if (!query) return
+    const memo = results.get(query) || new WeakMap()
+    results.delete(query)
+    results.set(query, memo)
+    if (results.size > SEARCH_CACHE_LIMIT) results.delete(results.keys().next().value)
+    return searchDocuments(visible, searchCache, memo, compilePattern(query), signal)
+  }
+
   const replaceSearchCache = (map) => {
     searchCache.clear()
     for (const [key, state] of map) searchCache.set(key, state)
-    while (searchCache.size > SEARCH_CACHE_LIMIT) {
-      searchCache.delete(searchCache.keys().next().value)
-    }
   }
 
   const buildStorageState = async () => {
@@ -175,6 +186,7 @@ export function apply(ctx, config) {
       defaultDirectory: defaultCacheDir,
       sizeBytes,
       entryCount: searchCache.size,
+      progress,
     }
   }
 
@@ -200,7 +212,7 @@ export function apply(ctx, config) {
     }
 
     let rollback
-    const previousMap = cloneCacheMap(searchCache)
+    const previousMap = new Map(searchCache)
     await enqueueWrite(async () => {
       const oldFile = join(oldDir, CACHE_FILE_NAME)
       const newFile = join(newDir, CACHE_FILE_NAME)
@@ -222,7 +234,7 @@ export function apply(ctx, config) {
       }
       rollback = { oldText, oldExisted, targetText, targetExisted, previousMap }
 
-      const merged = cloneCacheMap(previousMap)
+      const merged = new Map(previousMap)
       if (oldText !== undefined) {
         for (const [key, state] of parseCacheMap(oldText)) {
           if (!merged.has(key)) merged.set(key, state)
@@ -238,8 +250,6 @@ export function apply(ctx, config) {
           }
         }
       }
-      while (merged.size > SEARCH_CACHE_LIMIT) merged.delete(merged.keys().next().value)
-
       await fs.mkdir(newDir, { recursive: true })
       if (merged.size > 0 || targetText !== undefined) {
         await writeCacheFile(newDir, serializeCacheMap(merged))
@@ -279,6 +289,9 @@ export function apply(ctx, config) {
       clearTimeout(persistTimer)
       persistTimer = undefined
     }
+    clearTimeout(timer)
+    warmup.abort()
+    results.clear()
     const dir = readCacheDir()
     await enqueueWrite(async () => {
       let names = []
@@ -358,7 +371,7 @@ export function apply(ctx, config) {
         }
         try {
           const body = await readJsonBody(request)
-          sendJson(response, 200, await chooseStorageDirectory(body && body.directory))
+          sendJson(response, 200, await exclusive(() => chooseStorageDirectory(body && body.directory)))
         } catch (error) {
           sendJson(response, 400, { error: errorMessage(error) })
         }
@@ -375,7 +388,7 @@ export function apply(ctx, config) {
           return
         }
         try {
-          sendJson(response, 200, await clearStorageCache())
+          sendJson(response, 200, await exclusive(clearStorageCache))
         } catch (error) {
           sendJson(response, 500, { error: errorMessage(error) })
         }
@@ -409,27 +422,14 @@ export function apply(ctx, config) {
       return originalSearch.call(this, request, signal)
     }
 
-    await cacheReady
-    const pattern = compilePattern(query)
-    const records = await provider.listSessions(signal)
-    const visible = records.filter(isSidebarSession)
     const persistence = getService('sessionPersistence')
     const sessionStore = getService('sessions')
-
     let hits
     if (persistence && sessionStore) {
-      hits = await incrementalSearch({
-        persistence,
-        sessionStore,
-        visible,
-        pattern,
-        query,
-        signal,
-        cache: searchCache,
-        warnedSessions,
-      })
-      schedulePersist()
+      hits = await exclusive(() => refresh({ provider, persistence, sessionStore }, signal, query))
     } else if (typeof provider.readSurface === 'function') {
+      const visible = (await provider.listSessions(signal)).filter(isSidebarSession)
+      const pattern = compilePattern(query)
       hits = await fullSurfaceSearch(provider, visible, pattern, signal, warnedSessions)
     } else {
       return originalSearch.call(this, request, signal)
@@ -444,132 +444,124 @@ export function apply(ctx, config) {
     return { items: authorized, hasMore: hits.length > MAX_RESULTS }
   }
 
+  // Some hosts expose session services only in the request context.
+  const warmup = new AbortController()
+  const timer = setTimeout(() => {
+    void exclusive(async () => {
+      const provider = ctx.get('sessionQuery')
+      const persistence = ctx.get('sessionPersistence')
+      const sessionStore = ctx.get('sessions')
+      if (provider?.listSessions && persistence && sessionStore) {
+        await refresh({ provider, persistence, sessionStore }, warmup.signal)
+      }
+    }).catch(error => {
+      if (!warmup.signal.aborted) console.warn('[full-conversation-search] warmup:', errorMessage(error))
+    })
+  }, 500)
+  timer.unref?.()
   proto.search = replacement
   ctx.effect(() => () => {
+    clearTimeout(timer)
+    warmup.abort()
     if (proto.search === replacement) Object.defineProperty(proto, 'search', descriptor)
     if (persistTimer !== undefined) {
       clearTimeout(persistTimer)
       persistTimer = undefined
+      void enqueueWrite(writeCacheSnapshot).catch(() => {})
     }
-    void enqueueWrite(writeCacheSnapshot).catch(() => {})
   }, 'full-conversation-search: replace sidebar content search')
 }
 
-async function incrementalSearch({
-  persistence, sessionStore, visible, pattern, query, signal, cache, warnedSessions,
-}) {
-  const snapshotOptions = signal === undefined ? undefined : { signal }
-  const snapshots = await persistence.list(snapshotOptions)
-  const snapshotById = new Map(snapshots.map(snapshot => [snapshot.header.id, snapshot]))
-  const state = searchStateFor(cache, query)
-
-  for (const record of visible) {
-    if (signal && signal.aborted) signal.throwIfAborted()
-    const sessionId = record.header.id
-    const snapshot = snapshotById.get(sessionId)
-    if (snapshot && snapshot.formatStatus === 'migration-required') continue
-
-    const live = typeof sessionStore.get === 'function' ? sessionStore.get(sessionId) : undefined
-    if (live !== undefined) {
-      await scanLiveSession(state, sessionId, live, snapshot, pattern, signal, warnedSessions)
-    } else if (snapshot !== undefined) {
-      await scanPersistedSession(
-        state, sessionId, snapshot, persistence, pattern, signal, warnedSessions,
-      )
+async function updateIndex({ persistence, sessionStore }, visible, signal, cache, warned, persist, progress) {
+  const options = signal ? { signal } : undefined
+  const snapshots = await persistence.list(options)
+  const byId = new Map(snapshots.map(item => [item.header.id, item]))
+  const ids = new Set(visible.map(record => record.header.id))
+  let dirty = false
+  for (const id of cache.keys()) {
+    if (!ids.has(id) && !byId.has(id)) {
+      cache.delete(id)
+      dirty = true
     }
   }
 
-  return collectHits(state, visible)
-}
-
-async function scanLiveSession(state, sessionId, live, snapshot, pattern, signal, warnedSessions) {
-  const previous = state.sessions.get(sessionId)
-  const cursor = previous === undefined ? 0 : previous.cursor
-  const currentSeq = typeof live.seq === 'number' ? live.seq : undefined
-
-  if (previous !== undefined && currentSeq !== undefined && currentSeq <= cursor) {
-    if (snapshot !== undefined) previous.revision = snapshot.revision
-    return
+  let next = 0
+  async function worker() {
+    while (next < visible.length && !signal?.aborted) {
+      await updateSession(visible[next++].header.id)
+      progress.done++
+      if (progress.done % 16 === 0) await new Promise(resolve => setImmediate(resolve))
+    }
   }
 
-  let events
-  try {
-    events = await live.readEvents(cursor)
-  } catch (error) {
-    if (signal && signal.aborted) throw error
-    warnOnce(warnedSessions, sessionId, error)
-    return
-  }
-
-  if (events.length > 0) {
-    processSessionEvents(state, sessionId, events, pattern)
-    const lastSeq = events[events.length - 1].seq
-    state.sessions.set(sessionId, {
-      cursor: Math.max(cursor, lastSeq + 1),
-      ...(snapshot !== undefined
-        ? { revision: snapshot.revision }
-        : previous !== undefined && previous.revision !== undefined
-          ? { revision: previous.revision }
-          : {}),
-    })
-  } else if (previous === undefined) {
-    state.sessions.set(sessionId, {
-      cursor: 0,
-      ...(snapshot !== undefined ? { revision: snapshot.revision } : {}),
-    })
-  } else if (snapshot !== undefined) {
-    previous.revision = snapshot.revision
-  }
-}
-
-async function scanPersistedSession(state, sessionId, snapshot, persistence, pattern, signal, warnedSessions) {
-  const previous = state.sessions.get(sessionId)
-  const cursor = previous === undefined ? 0 : previous.cursor
-
-  if (previous !== undefined) {
-    if (typeof snapshot.eventCount === 'number') {
-      if (snapshot.eventCount <= cursor) {
-        previous.revision = snapshot.revision
-        return
-      }
-    } else if (previous.revision === snapshot.revision) {
+  async function updateSession(id) {
+    const snapshot = byId.get(id)
+    const live = sessionStore.get?.(id)
+    const previous = cache.get(id)
+    if ((!live && !snapshot) || snapshot?.formatStatus === 'migration-required') {
+      if (cache.delete(id)) dirty = true
       return
     }
-  } else if (typeof snapshot.eventCount === 'number' && snapshot.eventCount === 0) {
-    state.sessions.set(sessionId, { cursor: 0, revision: snapshot.revision })
-    return
-  }
+    const count = live ? live.seq : snapshot.eventCount
+    const revision = snapshot?.revision
+    const sameRevision = previous && previous.revision === revision
+    if (previous && sameRevision && (count === previous.cursor ||
+      (!live && count == null && revision != null))) return
 
-  const openOptions = signal === undefined ? undefined : { signal }
-  let handle
-  try {
-    handle = await persistence.open(sessionId, 'read', openOptions)
-    const read = await handle.read(cursor, undefined, openOptions)
-    const events = read.events
-    if (events.length > 0) {
-      processSessionEvents(state, sessionId, events, pattern)
-      const lastSeq = events[events.length - 1].seq
-      state.sessions.set(sessionId, {
-        cursor: Math.max(cursor, lastSeq + 1),
-        revision: snapshot.revision,
+    // A shorter log or a changed revision without growth may be a rewrite.
+    const append = previous && (count > previous.cursor ||
+      (live && count == null && sameRevision))
+    const cursor = append ? previous.cursor : 0
+    let handle
+    try {
+      let events = []
+      if (live) events = await live.readEvents(cursor)
+      else if (count !== 0) {
+        handle = await persistence.open(id, 'read', options)
+        events = (await handle.read(cursor, undefined, options)).events
+      }
+      if (signal?.aborted) return
+      if (append && !events.length) return
+      const documents = extractQuestionAndConclusionDocuments(events)
+      cache.set(id, {
+        revision, updatedAt: Date.now(),
+        cursor: events.length ? events[events.length - 1].seq + 1 : cursor,
+        documents: append ? previous.documents.concat(documents) : documents,
       })
-    } else if (previous === undefined) {
-      state.sessions.set(sessionId, { cursor: 0, revision: snapshot.revision })
-    } else {
-      previous.revision = snapshot.revision
-    }
-  } catch (error) {
-    if (signal && signal.aborted) throw error
-    warnOnce(warnedSessions, sessionId, error)
-  } finally {
-    if (handle !== undefined) {
-      try {
-        await handle.close()
-      } catch {
-        // A close failure after a successful read does not change the read result.
+      dirty = true
+    } catch (error) {
+      if (signal?.aborted) return
+      if (cache.delete(id)) dirty = true
+      warnOnce(warned, id, error)
+    } finally {
+      if (handle) {
+        try { await handle.close() } catch { /* read already completed */ }
       }
     }
   }
+  // Drain all workers before releasing the queue even on cancellation.
+  const workers = await Promise.allSettled(Array.from({ length: 3 }, worker))
+  if (dirty) persist()
+  signal?.throwIfAborted()
+  for (const result of workers) if (result.status === 'rejected') throw result.reason
+}
+
+async function searchDocuments(visible, cache, memo, pattern, signal) {
+  const hits = []
+  for (const [order, record] of visible.entries()) {
+    if (order && order % 16 === 0) await new Promise(resolve => setImmediate(resolve))
+    signal?.throwIfAborted()
+    const sessionId = record.header.id
+    const entry = cache.get(sessionId)
+    if (!entry) continue
+    // Replacing an entry automatically invalidates all its memoized matches.
+    if (!memo.has(entry)) memo.set(entry, matchDocuments(entry.documents, pattern))
+    const found = memo.get(entry)
+    if (!found.best) continue
+    const best = { ...found.best, targets: found.targets }
+    hits.push({ sessionId, snippet: best.snippet, best, order })
+  }
+  return hits
 }
 
 async function fullSurfaceSearch(provider, visible, pattern, signal, warnedSessions) {
@@ -586,7 +578,7 @@ async function fullSurfaceSearch(provider, visible, pattern, signal, warnedSessi
       continue
     }
     if (!surface || !Array.isArray(surface.events)) continue
-    const found = matchDocumentsFromEvents(surface.events, pattern)
+    const found = matchDocuments(extractQuestionAndConclusionDocuments(surface.events), pattern)
     if (found.best === undefined) continue
     const best = { ...found.best, targets: found.targets }
     hits.push({
@@ -599,136 +591,24 @@ async function fullSurfaceSearch(provider, visible, pattern, signal, warnedSessi
   return hits
 }
 
-function collectHits(state, visible) {
-  const orderById = new Map()
-  for (let index = 0; index < visible.length; index += 1) {
-    orderById.set(visible[index].header.id, index)
-  }
-  const hits = []
-  for (const [sessionId, best] of state.matches) {
-    const order = orderById.get(sessionId)
-    if (order === undefined) continue
-    hits.push({
-      sessionId,
-      snippet: best.snippet,
-      best,
-      order,
-    })
-  }
-  return hits
-}
-
-function searchStateFor(cache, query) {
-  const key = query.toLowerCase()
-  const existing = cache.get(key)
-  if (existing !== undefined) {
-    cache.delete(key)
-    cache.set(key, existing)
-    existing.updatedAt = Date.now()
-    return existing
-  }
-  const state = {
-    sessions: new Map(),
-    matches: new Map(),
-    updatedAt: Date.now(),
-  }
-  cache.set(key, state)
-  while (cache.size > SEARCH_CACHE_LIMIT) {
-    const oldest = cache.keys().next().value
-    cache.delete(oldest)
-  }
-  return state
-}
-
 function serializeCacheMap(map) {
-  const entries = []
-  for (const [key, state] of map) {
-    entries.push({
-      key,
-      updatedAt: Number.isFinite(state.updatedAt) ? state.updatedAt : 0,
-      sessions: Array.from(state.sessions || [], ([id, info]) => [id, info]),
-      matches: Array.from(state.matches || [], ([id, best]) => [id, best]),
-    })
-  }
-  return JSON.stringify({ version: CACHE_VERSION, savedAt: new Date().toISOString(), entries })
+  return JSON.stringify({ version: CACHE_VERSION, entries: [...map] })
 }
 
 function parseCacheMap(text) {
   const data = JSON.parse(text)
-  if (!data || data.version !== CACHE_VERSION || !Array.isArray(data.entries)) return new Map()
   const result = new Map()
-  for (const raw of data.entries) {
-    if (!raw || typeof raw.key !== 'string' || raw.key === '') continue
-    const sessions = new Map()
-    if (Array.isArray(raw.sessions)) {
-      for (const pair of raw.sessions) {
-        if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1] && typeof pair[1] === 'object') {
-          sessions.set(pair[0], pair[1])
-        }
-      }
-    }
-    const matches = new Map()
-    if (Array.isArray(raw.matches)) {
-      for (const pair of raw.matches) {
-        if (!Array.isArray(pair) || typeof pair[0] !== 'string') continue
-        const entry = parseCacheEntry(pair[1])
-        if (entry !== undefined) matches.set(pair[0], entry)
-      }
-    }
-    result.set(raw.key, {
-      sessions,
-      matches,
-      updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
-    })
-  }
-  while (result.size > SEARCH_CACHE_LIMIT) {
-    result.delete(result.keys().next().value)
+  if (data?.version !== CACHE_VERSION || !Array.isArray(data.entries)) return result
+  for (const pair of data.entries) {
+    if (!Array.isArray(pair)) continue
+    const [id, entry] = pair
+    if (typeof id !== 'string' || !Number.isSafeInteger(entry?.cursor) || entry.cursor < 0 ||
+      !Array.isArray(entry.documents) || !entry.documents.every(doc =>
+        Number.isSafeInteger(doc?.seq) && doc.seq >= 0 && doc.seq < entry.cursor &&
+        typeof doc.text === 'string' && Object.hasOwn(TYPE_RANK, doc.type))) continue
+    result.set(id, entry)
   }
   return result
-}
-
-function parseCacheEntry(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  if (typeof raw.snippet !== 'string'
-    || !Number.isSafeInteger(raw.seq)
-    || !Number.isFinite(raw.count)
-    || !Number.isFinite(raw.typeRank)
-    || !Number.isFinite(raw.length)
-    || !Number.isFinite(raw.time)
-    || (raw.type !== 'user/message' && raw.type !== 'assistant/message')) return undefined
-  if (!Array.isArray(raw.targets) || raw.targets.length === 0) return undefined
-  const targets = []
-  const seen = new Set()
-  for (const target of raw.targets) {
-    if (!target || typeof target !== 'object') return undefined
-    if (!Number.isSafeInteger(target.seq)
-      || (target.type !== 'user/message' && target.type !== 'assistant/message')
-      || !Number.isSafeInteger(target.occurrences)
-      || target.occurrences <= 0) return undefined
-    if (seen.has(target.seq)) continue
-    seen.add(target.seq)
-    targets.push({
-      seq: target.seq,
-      type: target.type,
-      ...(Number.isSafeInteger(target.turn) ? { turn: target.turn } : {}),
-      ...(Number.isSafeInteger(target.step) ? { step: target.step } : {}),
-      occurrences: target.occurrences,
-    })
-  }
-  if (targets.length === 0 || !targets.some(target => target.seq === raw.seq)) return undefined
-  targets.sort((a, b) => a.seq - b.seq)
-  return {
-    count: raw.count,
-    typeRank: raw.typeRank,
-    length: raw.length,
-    time: raw.time,
-    seq: raw.seq,
-    type: raw.type,
-    snippet: raw.snippet,
-    ...(Number.isSafeInteger(raw.turn) ? { turn: raw.turn } : {}),
-    ...(Number.isSafeInteger(raw.step) ? { step: raw.step } : {}),
-    targets,
-  }
 }
 
 function hitToItem(hit) {
@@ -765,51 +645,16 @@ function occurrenceStartIndex(targets, best) {
   return 0
 }
 
-function cloneCacheMap(map) {
-  const copy = new Map()
-  for (const [key, state] of map) {
-    copy.set(key, {
-      sessions: new Map(state.sessions || []),
-      matches: new Map(Array.from(state.matches || [], ([id, entry]) => [
-        id,
-        entry && typeof entry === 'object'
-          ? { ...entry, targets: Array.isArray(entry.targets) ? entry.targets.map(target => ({ ...target })) : [] }
-          : entry,
-      ])),
-      updatedAt: Number.isFinite(state.updatedAt) ? state.updatedAt : 0,
-    })
-  }
-  return copy
-}
-
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
-function processSessionEvents(state, sessionId, events, pattern) {
-  const found = matchDocumentsFromEvents(events, pattern)
-  if (found.best === undefined) return
-  const previous = state.matches.get(sessionId)
-  const targets = previous && Array.isArray(previous.targets) ? previous.targets.slice() : []
-  const seen = new Set(targets.map(target => target.seq))
-  for (const target of found.targets) {
-    if (seen.has(target.seq)) continue
-    seen.add(target.seq)
-    targets.push(target)
-  }
-  targets.sort((a, b) => a.seq - b.seq)
-  const best = previous === undefined || isBetterMatch(found.best, previous)
-    ? found.best
-    : bestFields(previous)
-  state.matches.set(sessionId, { ...best, targets })
-}
-
-function matchDocumentsFromEvents(events, pattern) {
-  const documents = extractQuestionAndConclusionDocuments(events, pattern)
+function matchDocuments(documents, pattern) {
   const targets = []
+  const global = new RegExp(pattern.source, 'giu')
   let best
   for (const document of documents) {
-    const occurrences = countMatches(document.text, pattern)
+    const occurrences = countMatches(document.text, global)
     if (occurrences === 0) continue
     targets.push(targetForDocument(document, occurrences))
     const candidate = bestForDocument(document, occurrences, pattern)
@@ -840,20 +685,6 @@ function bestForDocument(document, occurrences, pattern) {
     ...(document.turn === undefined ? {} : { turn: document.turn }),
     ...(document.step === undefined ? {} : { step: document.step }),
     snippet: makeSnippet(document.text, pattern),
-  }
-}
-
-function bestFields(entry) {
-  return {
-    count: entry.count,
-    typeRank: entry.typeRank,
-    length: entry.length,
-    time: entry.time,
-    seq: entry.seq,
-    type: entry.type,
-    ...(entry.turn === undefined ? {} : { turn: entry.turn }),
-    ...(entry.step === undefined ? {} : { step: entry.step }),
-    snippet: entry.snippet,
   }
 }
 
@@ -901,7 +732,7 @@ function isSidebarSession(record) {
     && header.origin !== 'side'
 }
 
-function extractQuestionAndConclusionDocuments(events, pattern) {
+function extractQuestionAndConclusionDocuments(events) {
   const documents = []
   for (const event of events) {
     if (!event || typeof event !== 'object') continue
@@ -912,7 +743,7 @@ function extractQuestionAndConclusionDocuments(events, pattern) {
       // notices do not. Keep only real user input.
       if (typeof source.rpcId !== 'string' || source.rpcId === '') continue
       const text = textOfContent(event.data.content)
-      if (text === '' || !pattern.test(text)) continue
+      if (text === '') continue
       documents.push({
         seq: event.seq,
         type: event.type,
@@ -925,7 +756,7 @@ function extractQuestionAndConclusionDocuments(events, pattern) {
       // A message with a tool call is an intermediate step, not the conclusion.
       if (content.some(block => block && block.type === 'tool-call')) continue
       const text = textOfContent(content)
-      if (text === '' || !pattern.test(text)) continue
+      if (text === '') continue
       const turn = event.data.turn
       const step = event.data.step
       documents.push({
@@ -972,8 +803,7 @@ function warnOnce(warnedSessions, sessionId, error) {
   )
 }
 
-function countMatches(text, pattern) {
-  const global = new RegExp(pattern.source, 'giu')
+function countMatches(text, global) {
   let count = 0
   for (;;) {
     const match = global.exec(text)
